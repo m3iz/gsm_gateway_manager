@@ -14,6 +14,14 @@ from gui.audio_panel import AudioPanel, AudioUploadWorker
 from gui.call_panel import CallPanel
 
 
+def write_wav(path, rate, channels, frames):
+    with wave.open(path, "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(rate)
+        wav_file.writeframes(frames)
+
+
 class FakePort:
     is_open = True
     port = "fake"
@@ -403,13 +411,10 @@ class AudioUploadRegressionTests(unittest.TestCase):
             def upload_file(self, path, remote_name=None, progress_callback=None):
                 return False, "+CME ERROR: storage full"
 
-        with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
-            with wave.open(audio.name, "wb") as wav_file:
-                wav_file.setnchannels(1)
-                wav_file.setsampwidth(2)
-                wav_file.setframerate(8000)
-                wav_file.writeframes(b"\x00\x00" * 10)
-            worker = AudioUploadWorker(RejectingModem(), audio.name)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "input.wav")
+            write_wav(path, 8000, 1, b"\x00\x00" * 10)
+            worker = AudioUploadWorker(RejectingModem(), path)
             results = []
             worker.completed.connect(lambda *result: results.append(result))
 
@@ -433,20 +438,17 @@ class AudioUploadRegressionTests(unittest.TestCase):
                 return True, "Uploaded"
 
         modem = InspectingModem()
-        with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
-            with wave.open(audio.name, "wb") as wav_file:
-                wav_file.setnchannels(2)
-                wav_file.setsampwidth(2)
-                wav_file.setframerate(44100)
-                wav_file.writeframes(b"\x00\x00\x00\x00" * 441)
-            worker = AudioUploadWorker(modem, audio.name)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = os.path.join(temp_dir, "input.wav")
+            write_wav(source_path, 44100, 2, b"\x00\x00\x00\x00" * 441)
+            worker = AudioUploadWorker(modem, source_path)
             results = []
             worker.completed.connect(lambda *result: results.append(result))
 
             worker.run()
 
         self.assertEqual(modem.audio_format, (8000, 1, 2))
-        self.assertNotEqual(modem.uploaded_path, audio.name)
+        self.assertNotEqual(modem.uploaded_path, source_path)
         self.assertFalse(os.path.exists(modem.uploaded_path))
         self.assertTrue(results[0][0], results)
 
@@ -460,13 +462,10 @@ class AudioUploadRegressionTests(unittest.TestCase):
                 return True, f"Uploaded {remote_name}"
 
         panel = AudioPanel(AcceptingModem(), FakeLogger())
-        with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
-            with wave.open(audio.name, "wb") as wav_file:
-                wav_file.setnchannels(1)
-                wav_file.setsampwidth(2)
-                wav_file.setframerate(8000)
-                wav_file.writeframes(b"\x00\x00" * 10)
-            panel.file_input.setText(audio.name)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "input.wav")
+            write_wav(path, 8000, 1, b"\x00\x00" * 10)
+            panel.file_input.setText(path)
             panel._on_upload_clicked()
             worker = panel.worker
             loop = QEventLoop()
