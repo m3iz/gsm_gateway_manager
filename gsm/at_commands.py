@@ -17,6 +17,15 @@ AT_QUICSEL = "AT+QUICSEL"  # Quectel SIM switch
 ATD = "ATD{};"  # Dial
 ATH = "ATH"  # Hang up
 
+# Audio playback / file system (SIMCom A76XX)
+AT_CCMXPLAY = 'AT+CCMXPLAY="{}",{},{}'  # file, play_path (0=local, 1=remote), repeat
+AT_CCMXSTOP = "AT+CCMXSTOP"
+AT_CFTRANRX = 'AT+CFTRANRX="{}",{}'  # remote path, size
+AT_FSATTRI = 'AT+FSATTRI="{}"'
+AT_FSDEL = 'AT+FSDEL="{}"'
+AT_FSLS = "AT+FSLS"
+AT_FSMEM = "AT+FSMEM"
+
 # SMS
 AT_CMGF = "AT+CMGF={}"  # Set SMS mode (1=text)
 AT_CMGS = "AT+CMGS=\"{}\""  # Send SMS

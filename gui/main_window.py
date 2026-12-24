@@ -67,6 +67,15 @@ class MainWindow(QMainWindow):
                                 self.height() - self.watermark.height() - 20)
         super().resizeEvent(event)
 
+    def closeEvent(self, event):
+        if self.call_panel.audio_panel.is_uploading:
+            QMessageBox.warning(
+                self, "Audio upload in progress",
+                "Wait for the modem upload to finish before closing the application.")
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def setup_menus(self):
         menubar = self.menuBar()
         file_menu = menubar.addMenu("File")
@@ -102,13 +111,13 @@ class MainWindow(QMainWindow):
         main_layout.setSpacing(5)
         central.setLayout(main_layout)
 
-        # ========== TOP PANEL (Horizontal toolbar) ==========
+        # ========== TOP PANEL (original horizontal toolbar) ==========
         top_panel = QWidget()
         top_panel.setStyleSheet("QWidget { background-color: #2d2d2d; border-radius: 5px; }")
         top_layout = QHBoxLayout(top_panel)
         top_layout.setContentsMargins(5, 5, 5, 5)
         top_layout.setSpacing(5)
-        
+
         # Create panels
         self.stat_panel = StatisticsPanel(self.logger)
         self.conn_panel = ConnectionPanel(self.modem, self.logger)
@@ -117,15 +126,21 @@ class MainWindow(QMainWindow):
         self.call_panel = CallPanel(self.modem, self.logger, self.stat_panel)
         self.sms_panel = SmsPanel(self.modem, self.logger, self.stat_panel)
         self.scheduler_panel = SchedulerPanel(self.logger, self.call_panel, self.sms_panel)
-        
-        # Add to top layout with stretch
+
         top_layout.addWidget(self.conn_panel, 1)
         top_layout.addWidget(self.sim_panel, 1)
         top_layout.addWidget(self.imei_panel, 1)
         top_layout.addWidget(self.call_panel, 1)
         top_layout.addWidget(self.sms_panel, 1)
         top_layout.addWidget(self.scheduler_panel, 1)
-        
+
+        self.top_scroll = QScrollArea()
+        self.top_scroll.setWidget(top_panel)
+        self.top_scroll.setWidgetResizable(True)
+        self.top_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.top_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.top_scroll.setFrameShape(QFrame.Shape.NoFrame)
+
         # ========== BOTTOM SECTION ==========
         bottom_panel = QWidget()
         bottom_layout = QHBoxLayout(bottom_panel)
@@ -151,7 +166,8 @@ class MainWindow(QMainWindow):
         
         # ========== MAIN VERTICAL SPLITTER ==========
         main_splitter = QSplitter(Qt.Orientation.Vertical)
-        main_splitter.addWidget(top_panel)
+        main_splitter.setChildrenCollapsible(False)
+        main_splitter.addWidget(self.top_scroll)
         main_splitter.addWidget(bottom_panel)
         main_splitter.setSizes([int(self.height() * 0.45), int(self.height() * 0.55)])
         

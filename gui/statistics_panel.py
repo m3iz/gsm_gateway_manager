@@ -14,7 +14,8 @@ class StatisticsPanel(QWidget):
             'successful_calls': 0,
             'rejected_calls': 0,
             'network_errors': 0,
-            'sms_sent': 0
+            'sms_sent': 0,
+            'audio_files': 0
         }
         self.init_ui()
         self.timer = QTimer()

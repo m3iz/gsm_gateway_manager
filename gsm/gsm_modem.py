@@ -1,3 +1,5 @@
+import os
+import re
 import time
 from typing import Optional
 from .serial_manager import SerialManager
@@ -192,3 +194,175 @@ class GsmModem:
                 return True
             time.sleep(1)
         return False
+
+    # ---------- Audio upload / playback (SIMCom A76XX) ----------
+
+    def _port_ready(self) -> bool:
+        return bool(self.connected and self.serial.port and self.serial.port.is_open)
+
+    def _raw_read_until(self, markers, timeout: float) -> bytes:
+        """Read raw bytes until any of markers is seen or timeout expires."""
+        deadline = time.time() + timeout
+        buf = b""
+        while time.time() < deadline:
+            if not self._port_ready():
+                break
+            waiting = self.serial.port.in_waiting
+            if waiting:
+                chunk = self.serial.port.read(waiting)
+                if chunk:
+                    buf += chunk
+                    if any(m in buf for m in markers):
+                        break
+            else:
+                time.sleep(0.02)
+        return buf
+
+    @staticmethod
+    def _sanitize_remote_name(name: str) -> str:
+        name = os.path.basename((name or "").replace("\\", "/")).strip()
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+        if not name or name in (".", ".."):
+            name = "audio_call.wav"
+        return name
+
+    def upload_file(self, local_path: str, remote_name: str = None,
+                    progress_callback=None):
+        """
+        Upload a file to the modem EFS (C:/) via AT+CFTRANRX.
+
+        Data is streamed in 256-byte chunks with a 55 ms pause, as required by
+        the A76XX manual (sending faster overflows the UART).
+        Returns (success, message).
+        """
+        if not self._port_ready():
+            return False, "Modem not connected"
+        if not os.path.isfile(local_path):
+            return False, f"File not found: {local_path}"
+        try:
+            with open(local_path, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            return False, f"Cannot read file: {e}"
+        if not data:
+            return False, "File is empty"
+
+        name = self._sanitize_remote_name(remote_name or os.path.basename(local_path))
+        remote_path = f"C:/{name}"
+        port = self.serial.port
+
+        delete_response = self.serial.send_command(at.AT_FSDEL.format(name), timeout=3)
+        # A plain ERROR is returned when the file does not exist; final size
+        # verification below still ensures that the replacement is complete.
+        if not any(line.strip() in ("OK", "ERROR") for line in delete_response):
+            return False, f"Unexpected response deleting modem file: {delete_response}"
+
+        try:
+            port.reset_input_buffer()
+        except Exception as e:
+            return False, f"Cannot reset modem input before upload: {e}"
+
+        try:
+            command = (at.AT_CFTRANRX.format(remote_path, len(data)) + "\r\n").encode()
+            if port.write(command) != len(command):
+                return False, "Modem accepted only part of the upload command"
+            port.flush()
+        except Exception as e:
+            return False, f"Upload command failed: {e}"
+
+        try:
+            prompt = self._raw_read_until((b">", b"ERROR"), timeout=10)
+        except Exception as e:
+            return False, f"Serial read failed while waiting for upload prompt: {e}"
+        if b">" not in prompt or b"ERROR" in prompt.upper():
+            return False, f"No data prompt from modem: {prompt[-150:]!r}"
+
+        total = len(data)
+        sent = 0
+        try:
+            while sent < total:
+                part = data[sent:sent + 256]
+                written = port.write(part)
+                if written != len(part):
+                    return False, f"Short modem write: {written} of {len(part)} bytes"
+                port.flush()
+                sent += len(part)
+                if progress_callback:
+                    try:
+                        progress_callback(sent, total)
+                    except Exception as e:
+                        if self.logger:
+                            self.logger.warning(f"Audio upload progress callback failed: {e}")
+                time.sleep(0.055)
+        except Exception as e:
+            return False, f"Upload write error: {e}"
+
+        try:
+            resp = self._raw_read_until((b"OK", b"ERROR"), timeout=20)
+        except Exception as e:
+            return False, f"Serial read failed while waiting for upload result: {e}"
+        response_lines = [
+            line.strip() for line in resp.decode("utf-8", errors="replace").splitlines()
+        ]
+        if any("ERROR" in line.upper() for line in response_lines):
+            return False, f"Modem rejected audio upload: {response_lines}"
+        if "OK" not in response_lines:
+            return False, f"Upload failed: {resp[-150:]!r}"
+
+        # Verify size on the modem filesystem.
+        verify = self.serial.send_command(at.AT_FSATTRI.format(name), timeout=3)
+        if any("ERROR" in line.upper() for line in verify):
+            return False, f"Modem could not verify uploaded file: {verify}"
+        if not any(line.strip() == "OK" for line in verify):
+            return False, f"Modem did not complete file verification: {verify}"
+        size_ok = False
+        for line in verify:
+            if "+FSATTRI:" in line:
+                try:
+                    size_ok = int(line.split(":", 1)[1].strip()) == total
+                except ValueError:
+                    pass
+        if not size_ok:
+            return False, f"Size verification failed: {verify}"
+
+        return True, f"Uploaded {name} ({total} bytes)"
+
+    def play_audio(self, remote_name: str, play_path: int = 1, repeat: int = 1) -> bool:
+        """
+        Start audio playback with AT+CCMXPLAY.
+        play_path: 0 = local (handset), 1 = remote (to callee, during a call).
+        repeat: 0 = play once, 1..255 = number of repeats.
+        """
+        if not self._port_ready():
+            self.last_error = "Modem not connected"
+            return False
+        name = self._sanitize_remote_name(remote_name)
+        path = name if ":" in name else f"C:/{name}"
+        cmd = at.AT_CCMXPLAY.format(path, int(play_path), int(repeat))
+        resp = self.serial.send_command(cmd, timeout=5)
+        ok = any("OK" in line for line in resp) and not any("ERROR" in line for line in resp)
+        if not ok:
+            self.last_error = "; ".join(resp) or "CCMXPLAY failed"
+        return ok
+
+    def stop_audio(self) -> bool:
+        if not self._port_ready():
+            return False
+        resp = self.serial.send_command(at.AT_CCMXSTOP, timeout=3)
+        return any("OK" in line for line in resp)
+
+    def list_files(self) -> list:
+        if not self._port_ready():
+            return []
+        resp = self.serial.send_command(at.AT_FSLS, timeout=3)
+        files = []
+        capture = False
+        for line in resp:
+            if "FILES:" in line:
+                capture = True
+                continue
+            if capture:
+                if not line or line == "OK":
+                    continue
+                files.append(line)
+        return files
