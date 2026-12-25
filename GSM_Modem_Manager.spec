@@ -23,6 +23,7 @@ exe = EXE(
     a.datas,
     [],
     name='GSM_Modem_Manager',
+    icon='logo.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
