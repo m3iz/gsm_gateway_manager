@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""
-GSM Modem Manager - Main entry point.
-"""
+"""NX-ICE Control Suite entry point."""
 ##import faulthandler
 import sys
 from pathlib import Path
