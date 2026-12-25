@@ -406,6 +406,7 @@ class CallPanel(QWidget):
             self._finish_audio_call("Modem disconnected", hangup=False)
             return
 
+        playback_stopped = False
         while port.in_waiting:
             line = port.readline().decode("utf-8", errors="ignore").strip()
             if not line:
@@ -413,8 +414,8 @@ class CallPanel(QWidget):
             self.logger.rx(line)
             lower_line = line.lower()
             if "audio play stop" in lower_line:
-                self._finish_audio_call("Playback finished", hangup=True)
-                return
+                playback_stopped = True
+                continue
             if ("no carrier" in lower_line or "busy" in lower_line
                     or "voice call: end" in lower_line):
                 self._finish_audio_call("Call ended", hangup=False)
@@ -428,6 +429,14 @@ class CallPanel(QWidget):
                     self._start_audio_playback()
                     if not self.audio_call_timer.isActive():
                         return
+        if playback_stopped:
+            if self.audio_panel.repeat_checkbox.isChecked():
+                self.audio_playback_started = False
+                self.audio_panel.set_call_status("Repeating audio...")
+                self._start_audio_playback()
+            else:
+                self._finish_audio_call("Playback finished", hangup=True)
+            return
         if (not self.audio_playback_started
                 and time.monotonic() >= self._next_audio_clcc_poll):
             self._next_audio_clcc_poll = time.monotonic() + 1.0

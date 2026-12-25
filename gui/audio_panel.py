@@ -93,8 +93,11 @@ class AudioPanel(QWidget):
         self.upload_btn.clicked.connect(self._on_upload_clicked)
         self.play_checkbox = QCheckBox("Play audio")
         self.play_checkbox.setChecked(False)
+        self.repeat_checkbox = QCheckBox("Repeat")
+        self.repeat_checkbox.setChecked(False)
         controls.addWidget(self.upload_btn)
         controls.addWidget(self.play_checkbox)
+        controls.addWidget(self.repeat_checkbox)
         layout.addLayout(controls)
 
         self.status_label = QLabel("Audio not uploaded")

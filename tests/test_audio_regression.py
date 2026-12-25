@@ -85,10 +85,11 @@ class FakeLogger:
 
 
 class FakeStats:
-    stats = {}
+    def __init__(self):
+        self.stats = {}
 
     def increment(self, key, count=1):
-        pass
+        self.stats[key] = self.stats.get(key, 0) + count
 
 
 class FakeUploadPort:
@@ -181,6 +182,28 @@ class AudioCallRegressionTests(unittest.TestCase):
         panel._monitor_audio_call()
         self.assertEqual(modem.hangups, 1)
 
+    def test_manual_repeat_replays_until_remote_call_ends(self):
+        panel, modem = self.make_panel()
+        self.mark_audio_ready(panel)
+        panel.audio_panel.repeat_checkbox.setChecked(True)
+        panel.quick_number.setText("+79990000000")
+
+        panel.manual_dial()
+        modem.serial.port.lines.append(b"+VOICE CALL: BEGIN\r\n")
+        panel._monitor_audio_call()
+        modem.serial.port.lines.append(b"+AUDIOSTATE: audio play stop\r\n")
+        panel._monitor_audio_call()
+
+        self.assertEqual(modem.played, [
+            ("clip.wav", 1, 0),
+            ("clip.wav", 1, 0),
+        ])
+        self.assertEqual(modem.hangups, 0)
+        modem.serial.port.lines.append(b"NO CARRIER\r\n")
+        panel._monitor_audio_call()
+        self.assertFalse(panel.audio_call_timer.isActive())
+        self.assertEqual(len(modem.played), 2)
+
     def test_manual_call_polls_clcc_when_answer_urc_is_absent(self):
         panel, modem = self.make_panel()
         self.mark_audio_ready(panel)
@@ -210,6 +233,28 @@ class AudioCallRegressionTests(unittest.TestCase):
         modem.serial.port.lines.append(b"+AUDIOSTATE: audio play stop\r\n")
         panel._monitor_audio_call()
         self.assertEqual(modem.hangups, 1)
+        panel.call_timer.stop()
+
+    def test_automated_repeat_replays_after_each_play_stop(self):
+        panel, modem = self.make_panel()
+        self.mark_audio_ready(panel)
+        panel.audio_panel.repeat_checkbox.setChecked(True)
+        panel.calling_active = True
+        modem.serial.port.lines.append(
+            b'+CLCC: 1,0,0,0,0,"+79990000000",145\r\n')
+
+        panel._monitor_call()
+        modem.serial.port.lines.append(b"+AUDIOSTATE: audio play stop\r\n")
+        panel._monitor_audio_call()
+
+        self.assertEqual(modem.played, [
+            ("clip.wav", 1, 0),
+            ("clip.wav", 1, 0),
+        ])
+        self.assertEqual(modem.hangups, 0)
+        modem.serial.port.lines.append(b"NO CARRIER\r\n")
+        panel._monitor_audio_call()
+        self.assertFalse(panel.audio_call_timer.isActive())
         panel.call_timer.stop()
 
     def test_automated_audio_call_polls_clcc_when_no_answer_urc_arrives(self):
@@ -258,6 +303,60 @@ class AudioCallRegressionTests(unittest.TestCase):
 
         self.assertEqual(modem.played, [])
         self.assertTrue(panel.call_timer.isActive())
+        panel.call_timer.stop()
+
+    def test_automated_no_audio_answer_schedules_next_call_without_playback(self):
+        panel, modem = self.make_panel()
+        panel.phone_input.setText("9990000000")
+        panel.delay_spin.setValue(60)
+
+        with patch("gui.call_panel.time.sleep"):
+            panel.start_calling()
+            modem.serial.port.lines.append(
+                b'+CLCC: 1,0,0,0,0,"+79990000000",145\r\n')
+            panel._monitor_call()
+
+        self.assertEqual(
+            modem.serial.commands.count("ATD+79990000000;"), 1)
+        self.assertEqual(modem.played, [])
+        self.assertEqual(panel.stat_panel.stats.get("successful_calls"), 1)
+        self.assertTrue(panel.call_timer.isActive())
+        self.assertFalse(panel.monitor_timer.isActive())
+        self.assertFalse(panel.answer_timer.isActive())
+        panel.stop_calling()
+
+    def test_automated_no_audio_cycle_can_dial_again_without_playback(self):
+        panel, modem = self.make_panel()
+        panel.phone_input.setText("9990000000")
+        panel.delay_spin.setValue(60)
+
+        with patch("gui.call_panel.time.sleep"):
+            panel.start_calling()
+            modem.serial.port.lines.append(
+                b'+CLCC: 1,0,0,0,0,"+79990000000",145\r\n')
+            panel._monitor_call()
+            panel.call_timer.stop()
+            panel.place_call()
+
+        self.assertEqual(
+            modem.serial.commands.count("ATD+79990000000;"), 2)
+        self.assertEqual(modem.played, [])
+        self.assertTrue(panel.monitor_timer.isActive())
+        self.assertTrue(panel.answer_timer.isActive())
+        panel.stop_calling()
+
+    def test_automated_no_audio_answer_timeout_schedules_next_call(self):
+        panel, modem = self.make_panel()
+        panel.calling_active = True
+        panel.delay_spin.setValue(60)
+
+        with patch("gui.call_panel.time.sleep"):
+            panel._answer_timeout()
+
+        self.assertEqual(modem.played, [])
+        self.assertTrue(panel.call_timer.isActive())
+        self.assertFalse(panel.monitor_timer.isActive() if panel.monitor_timer else False)
+        self.assertFalse(panel.answer_timer.isActive() if panel.answer_timer else False)
         panel.call_timer.stop()
 
     def test_country_selection_still_builds_international_number(self):
