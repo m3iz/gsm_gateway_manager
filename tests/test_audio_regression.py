@@ -13,6 +13,7 @@ from gsm import audio_utils
 from gsm.gsm_modem import GsmModem
 from gui.audio_panel import AudioPanel, AudioUploadWorker
 from gui.call_panel import CallPanel
+from gui.connection_panel import ConnectionPanel
 
 
 def write_wav(path, rate, channels, frames):
@@ -444,6 +445,88 @@ class AudioCallRegressionTests(unittest.TestCase):
         self.assertIn("audio file unavailable", panel.audio_panel.status_label.text())
         self.assertFalse(panel.audio_call_timer.isActive())
         panel.call_timer.stop()
+
+
+class NetworkRegistrationTests(unittest.TestCase):
+    class RegistrationSerial:
+        def __init__(self, response):
+            self.response = response
+            self.commands = []
+
+        def send_command(self, command, timeout=1):
+            self.commands.append(command)
+            return self.response
+
+    def test_registration_query_distinguishes_registered_and_unregistered(self):
+        serial = self.RegistrationSerial(["+CREG: 0,1", "OK"])
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = serial
+
+        self.assertTrue(modem.is_registered())
+        self.assertEqual(serial.commands, ["AT+CREG?"])
+
+        serial.response = ["+CREG: 0,2", "OK"]
+        self.assertFalse(modem.is_registered())
+
+    def test_registration_query_does_not_treat_modem_errors_as_unregistered(self):
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = self.RegistrationSerial(["+CME ERROR: 3"])
+
+        self.assertIsNone(modem.check_network_registration())
+
+    def test_registration_query_requires_a_complete_modem_response(self):
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = self.RegistrationSerial(["+CREG: 0,1"])
+
+        self.assertIsNone(modem.check_network_registration())
+
+    def test_registration_poll_updates_connection_panel_and_skips_busy_port(self):
+        class PanelSerial:
+            def get_available_ports(self):
+                return []
+
+        class PanelModem:
+            connected = True
+            operator = "Test operator"
+            network_info = {"mcc": "250", "mnc": "01"}
+            serial = PanelSerial()
+
+            def __init__(self):
+                self.updates = 0
+                self.checks = 0
+                self.registration = True
+
+            def update_network_info(self):
+                self.updates += 1
+
+            def check_network_registration(self):
+                self.checks += 1
+                return self.registration
+
+            def get_signal_percent(self):
+                return 50
+
+        modem = PanelModem()
+        panel = ConnectionPanel(modem, FakeLogger())
+        panel.refresh_timer.stop()
+        panel.update_network_display()
+
+        self.assertEqual(panel.registration_label.text(), "Registered")
+        self.assertEqual(modem.checks, 1)
+
+        modem.registration = False
+        panel.update_network_display()
+        self.assertEqual(panel.registration_label.text(), "Not registered")
+
+        panel._serial_operation_in_progress = lambda: True
+        panel.update_network_display()
+
+        self.assertEqual(modem.updates, 2)
+        self.assertEqual(modem.checks, 2)
+        panel.close()
 
 
 class AudioUploadRegressionTests(unittest.TestCase):

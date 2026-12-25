@@ -150,16 +150,27 @@ class GsmModem:
         return False
 
     def is_registered(self) -> bool:
+        return self.check_network_registration() is True
+
+    def check_network_registration(self) -> Optional[bool]:
+        """Return registration state, or None when the modem response is unknown."""
         if not self.connected:
-            return False
-        resp = self.serial.send_command("AT+CREG?", timeout=3)
+            return None
+        resp = self.serial.send_command(at.AT_CREG, timeout=3)
+        if any("ERROR" in line.upper() for line in resp):
+            return None
+        if not any(line.strip() == "OK" for line in resp):
+            return None
         for line in resp:
             if '+CREG:' in line:
                 parts = line.split(':')[1].strip().split(',')
                 if len(parts) >= 2:
-                    stat = parts[1].strip()
-                    return stat in ('1', '5')
-        return False
+                    try:
+                        stat = int(parts[1].strip())
+                    except ValueError:
+                        return None
+                    return stat in (1, 5)
+        return None
 
     def dial(self, number: str) -> bool:
         if not self.connected:

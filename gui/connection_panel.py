@@ -90,6 +90,8 @@ class ConnectionPanel(QWidget):
         self.signal_percent_label = QLabel("0%")
         self.operator_label = QLabel("Unknown")
         self.operator_code_label = QLabel("Unknown")
+        self.registration_label = QLabel("Unknown")
+        self.registration_label.setStyleSheet("color: #888;")
         self.sim_status_label = QLabel("Unknown")
         self.error_label = QLabel("")
         self.error_label.setStyleSheet("color: #ff5555; font-size: 9pt;")
@@ -106,6 +108,8 @@ class ConnectionPanel(QWidget):
         status_layout.addWidget(self.operator_label, row, 1, 1, 2); row += 1
         status_layout.addWidget(QLabel("Operator Code:   "), row, 0)
         status_layout.addWidget(self.operator_code_label, row, 1, 1, 2); row += 1
+        status_layout.addWidget(QLabel("Network:   "), row, 0)
+        status_layout.addWidget(self.registration_label, row, 1, 1, 2); row += 1
         status_layout.addWidget(QLabel("SIM:   "), row, 0)
         status_layout.addWidget(self.sim_status_label, row, 1, 1, 2); row += 1
 
@@ -169,6 +173,7 @@ class ConnectionPanel(QWidget):
             self.connect_btn.setText("Connect")
             self.conn_status.setText("Disconnected")
             self.conn_status.setStyleSheet("color: #ff5555; font-weight: bold;")
+            self._set_registration_status(None)
             self.sim_status_label.setText("Unknown")
             self.pin_btn.setVisible(False)
             self.error_label.hide()
@@ -203,6 +208,7 @@ class ConnectionPanel(QWidget):
                 self.modem.disconnect()
                 self.connect_btn.setText("Connect")
                 self.conn_status.setText("Failed")
+                self._set_registration_status(None)
                 self.error_label.setText("Error: No response to AT after connection")
                 self.error_label.show()
                 self.logger.error("Connection failed: no AT response")
@@ -211,6 +217,7 @@ class ConnectionPanel(QWidget):
             self.connect_btn.setText("Connect")
             error_msg = getattr(self.modem, 'last_error', 'Unknown error')
             self.conn_status.setText("Failed")
+            self._set_registration_status(None)
             self.error_label.setText(f"Error: {error_msg}")
             self.error_label.show()
             self.logger.error(f"Connection failed: {error_msg}")
@@ -265,8 +272,13 @@ class ConnectionPanel(QWidget):
 
     def update_network_display(self):
         if not self.modem.connected:
+            self._set_registration_status(None)
+            return
+        if self._serial_operation_in_progress():
             return
         self.modem.update_network_info()
+        registration = self.modem.check_network_registration()
+        self._set_registration_status(registration)
         percent = self.modem.get_signal_percent()
         self.signal_bar.setValue(percent)
         self.signal_percent_label.setText(f"{percent}%")
@@ -277,6 +289,36 @@ class ConnectionPanel(QWidget):
             self.operator_code_label.setText(f"{mcc}{mnc}")
         else:
             self.operator_code_label.setText("Unknown")
+
+    def _set_registration_status(self, registration):
+        if registration is True:
+            self.registration_label.setText("Registered")
+            self.registration_label.setStyleSheet(
+                "color: #55ff55; font-weight: bold;")
+        elif registration is False:
+            self.registration_label.setText("Not registered")
+            self.registration_label.setStyleSheet(
+                "color: #ff5555; font-weight: bold;")
+        else:
+            self.registration_label.setText("Unknown")
+            self.registration_label.setStyleSheet("color: #888;")
+
+    def _serial_operation_in_progress(self):
+        main_window = self.window()
+        call_panel = getattr(main_window, "call_panel", None)
+        if call_panel and (
+                call_panel.calling_active
+                or call_panel.manual_call_active
+                or call_panel.audio_call_timer.isActive()):
+            return True
+
+        audio_panel = getattr(call_panel, "audio_panel", None)
+        if audio_panel and audio_panel.is_busy:
+            return True
+
+        sms_panel = getattr(main_window, "sms_panel", None)
+        sms_worker = getattr(sms_panel, "sms_worker", None)
+        return sms_worker is not None and sms_worker.isRunning()
 
     def send_quick_cmd(self, cmd):
         if not self.modem.connected:
