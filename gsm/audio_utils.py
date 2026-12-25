@@ -18,6 +18,14 @@ import wave
 TARGET_RATE = 8000
 TARGET_CHANNELS = 1
 TARGET_WIDTH = 2  # bytes (16-bit PCM)
+MAX_AUDIO_FILE_SIZE_BYTES = 3 * 1024 * 1024
+
+
+def validate_audio_size(size: int) -> None:
+    if size > MAX_AUDIO_FILE_SIZE_BYTES:
+        raise ValueError(
+            f"Audio file exceeds the 3 MiB limit "
+            f"({size} bytes; maximum {MAX_AUDIO_FILE_SIZE_BYTES} bytes)")
 
 
 def _decode_raw_to_mono16(raw: bytes, nch: int, width: int) -> array.array:

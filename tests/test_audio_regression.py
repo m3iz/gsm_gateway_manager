@@ -6,9 +6,10 @@ import wave
 from collections import deque
 from unittest.mock import patch
 
-from PyQt6.QtCore import QEventLoop, QTimer
+from PyQt6.QtCore import QEventLoop, QSettings, QTimer
 from PyQt6.QtWidgets import QApplication
 
+from gsm import audio_utils
 from gsm.gsm_modem import GsmModem
 from gui.audio_panel import AudioPanel, AudioUploadWorker
 from gui.call_panel import CallPanel
@@ -84,6 +85,23 @@ class FakeLogger:
         pass
 
 
+class FakeSettings:
+    def __init__(self, values=None):
+        self.values = values or {}
+
+    def value(self, key, default=None):
+        return self.values.get(key, default)
+
+    def setValue(self, key, value):
+        self.values[key] = value
+
+    def sync(self):
+        pass
+
+    def status(self):
+        return QSettings.Status.NoError
+
+
 class FakeStats:
     def __init__(self):
         self.stats = {}
@@ -103,6 +121,9 @@ class FakeUploadPort:
         self.short_write = short_write
         self.expected_size = 0
         self.received = bytearray()
+        self.on_upload_complete = None
+        self.upload_path = None
+        self.events = []
 
     @property
     def in_waiting(self):
@@ -113,7 +134,10 @@ class FakeUploadPort:
 
     def write(self, data):
         if data.startswith(b"AT+CFTRANRX="):
-            self.expected_size = int(re.search(rb",(\d+)\r\n$", data).group(1))
+            match = re.search(rb'AT\+CFTRANRX="([^"]+)",(\d+)\r\n$', data)
+            self.upload_path = match.group(1).decode()
+            self.expected_size = int(match.group(2))
+            self.events.append(data.decode().strip())
             self.incoming.extend(self.prompt)
             return len(data)
 
@@ -124,6 +148,9 @@ class FakeUploadPort:
         self.received.extend(data)
         if len(self.received) == self.expected_size:
             self.incoming.extend(self.final_response)
+            if (self.on_upload_complete and b"OK" in self.final_response
+                    and b"ERROR" not in self.final_response):
+                self.on_upload_complete(self.upload_path.rsplit("/", 1)[-1])
         return len(data)
 
     def flush(self):
@@ -137,20 +164,48 @@ class FakeUploadPort:
 
 class FakeUploadSerial:
     def __init__(self, port, delete_response=None, verified_size=None,
-                 verify_response=None):
+                 verify_response=None, existing_files=None,
+                 leave_file_after_delete=False):
         self.port = port
-        self.delete_response = delete_response or ["ERROR"]
+        self.delete_response = delete_response or ["OK"]
         self.verified_size = verified_size
         self.verify_response = verify_response
+        self.leave_file_after_delete = leave_file_after_delete
+        self.files = set(
+            existing_files if existing_files is not None
+            else (["clip.wav"] if verified_size is not None else []))
+        self.upload_complete = False
+        self.commands = []
+        self.port.on_upload_complete = self._mark_uploaded
+        self.port.events = self.commands
+
+    def _mark_uploaded(self, name):
+        self.files.add(name)
+        self.upload_complete = True
+        if self.verified_size is None:
+            self.verified_size = len(self.port.received)
 
     def send_command(self, command, timeout=1):
+        self.commands.append(command)
+        if command == 'AT+FSCD="C:"' or command == "AT+FSCD?":
+            return ["+FSCD: C:/", "OK"]
+        if command == "AT+FSLS=2":
+            if not self.files:
+                return ["OK"]
+            return ["+FSLS: FILES:", *sorted(self.files), "OK"]
         if command.startswith("AT+FSDEL="):
+            if self.delete_response == ["OK"] and not self.leave_file_after_delete:
+                self.files.discard(command.split('"', 2)[1])
             return self.delete_response
         if command.startswith("AT+FSATTRI="):
-            if self.verify_response is not None:
+            name = command.split('"', 2)[1]
+            if self.verify_response is not None and (
+                    self.upload_complete or name not in self.files):
                 return self.verify_response
+            if name not in self.files:
+                return ["ERROR"]
             return [f"+FSATTRI: {self.verified_size}", "OK"]
-        return ["ERROR"]
+        return ["OK"]
 
 
 class AudioCallRegressionTests(unittest.TestCase):
@@ -422,6 +477,47 @@ class AudioUploadRegressionTests(unittest.TestCase):
         self.assertTrue(success, message)
         self.assertEqual(port.received, b"audio")
 
+    def test_upload_selects_c_directory_and_verifies_old_file_removal(self):
+        port = FakeUploadPort()
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = FakeUploadSerial(
+            port, verified_size=5, existing_files=["old.wav"])
+        with tempfile.NamedTemporaryFile(delete=False) as audio:
+            audio.write(b"audio")
+            path = audio.name
+        try:
+            success, message = modem.upload_file(
+                path, remote_name="new.wav", previous_remote_name="old.wav")
+        finally:
+            os.unlink(path)
+
+        self.assertTrue(success, message)
+        commands = modem.serial.commands
+        self.assertEqual(commands[:2], ['AT+FSCD="C:"', "AT+FSCD?"])
+        self.assertIn('AT+FSDEL="old.wav"', commands)
+        self.assertNotIn('AT+FSDEL="new.wav"', commands)
+        self.assertLess(commands.index('AT+FSDEL="old.wav"'),
+                        commands.index('AT+CFTRANRX="C:/new.wav",5'))
+
+    def test_upload_to_missing_destination_does_not_require_delete(self):
+        port = FakeUploadPort()
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = FakeUploadSerial(port, verified_size=None)
+        with tempfile.NamedTemporaryFile(delete=False) as audio:
+            audio.write(b"audio")
+            path = audio.name
+        try:
+            success, message = modem.upload_file(path, remote_name="clip.wav")
+        finally:
+            os.unlink(path)
+
+        self.assertTrue(success, message)
+        self.assertFalse(any(command.startswith("AT+FSDEL=")
+                             for command in modem.serial.commands))
+        self.assertEqual(port.received, b"audio")
+
     def test_modem_upload_error_is_reported_as_failure(self):
         port = FakeUploadPort(final_response=b"\r\n+CME ERROR: 514\r\n")
 
@@ -445,7 +541,25 @@ class AudioUploadRegressionTests(unittest.TestCase):
             port, verified_size=5, delete_response=["+CME ERROR: 3"])
 
         self.assertFalse(success)
-        self.assertIn("Unexpected response deleting", message)
+        self.assertIn("failed to delete old file", message)
+        self.assertEqual(port.expected_size, 0)
+
+    def test_upload_stops_if_deleted_file_remains_in_directory(self):
+        port = FakeUploadPort()
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = FakeUploadSerial(
+            port, verified_size=5, leave_file_after_delete=True)
+        with tempfile.NamedTemporaryFile(delete=False) as audio:
+            audio.write(b"audio")
+            path = audio.name
+        try:
+            success, message = modem.upload_file(path, remote_name="clip.wav")
+        finally:
+            os.unlink(path)
+
+        self.assertFalse(success)
+        self.assertIn("still exists after AT+FSDEL", message)
         self.assertEqual(port.expected_size, 0)
 
     def test_modem_rejection_before_data_prompt_is_reported(self):
@@ -505,6 +619,48 @@ class AudioUploadRegressionTests(unittest.TestCase):
         self.assertFalse(success)
         self.assertIn("Size verification failed", message)
 
+    def test_audio_size_limit_accepts_exactly_three_mib(self):
+        audio_utils.validate_audio_size(audio_utils.MAX_AUDIO_FILE_SIZE_BYTES)
+        with self.assertRaisesRegex(ValueError, "3 MiB limit"):
+            audio_utils.validate_audio_size(audio_utils.MAX_AUDIO_FILE_SIZE_BYTES + 1)
+
+    def test_upload_rejects_files_over_three_mib_before_modem_commands(self):
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = FakeUploadSerial(FakeUploadPort())
+        with tempfile.NamedTemporaryFile(delete=False) as audio:
+            audio.truncate(audio_utils.MAX_AUDIO_FILE_SIZE_BYTES + 1)
+            path = audio.name
+        try:
+            success, message = modem.upload_file(path, remote_name="large.wav")
+        finally:
+            os.unlink(path)
+
+        self.assertFalse(success)
+        self.assertIn("3 MiB limit", message)
+        self.assertEqual(modem.serial.commands, [])
+
+    def test_remote_file_size_requires_a_successful_modem_response(self):
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = FakeUploadSerial(FakeUploadPort(), verified_size=5)
+
+        size, message = modem.get_remote_file_size("clip.wav")
+
+        self.assertEqual(size, 5)
+        self.assertIn("Found clip.wav", message)
+
+    def test_remote_file_size_reports_missing_file(self):
+        modem = GsmModem()
+        modem.connected = True
+        modem.serial = FakeUploadSerial(
+            FakeUploadPort(), verify_response=["+CME ERROR: 3"])
+
+        size, message = modem.get_remote_file_size("clip.wav")
+
+        self.assertIsNone(size)
+        self.assertIn("could not inspect", message)
+
     def test_worker_forwards_modem_error_to_ui_completion_signal(self):
         class RejectingModem:
             def upload_file(self, path, remote_name=None, progress_callback=None):
@@ -513,13 +669,16 @@ class AudioUploadRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = os.path.join(temp_dir, "input.wav")
             write_wav(path, 8000, 1, b"\x00\x00" * 10)
+            source_stat = os.stat(path)
             worker = AudioUploadWorker(RejectingModem(), path)
             results = []
             worker.completed.connect(lambda *result: results.append(result))
 
             worker.run()
 
-        self.assertEqual(results, [(False, "+CME ERROR: storage full", "")])
+        self.assertEqual(
+            results[0][:4], (False, "+CME ERROR: storage full", "", 0))
+        self.assertEqual(results[0][4:], (source_stat.st_size, source_stat.st_mtime_ns))
 
     def test_worker_converts_and_cleans_up_temporary_audio(self):
         class InspectingModem:
@@ -552,15 +711,26 @@ class AudioUploadRegressionTests(unittest.TestCase):
         self.assertTrue(results[0][0], results)
 
     def test_audio_panel_reports_completion_and_releases_worker(self):
+        settings = FakeSettings({
+            AudioPanel.SETTINGS_PREFIX + "remote_name": "old.wav",
+            AudioPanel.SETTINGS_PREFIX + "remote_size": 5,
+        })
+
         class AcceptingModem:
             connected = True
 
-            def upload_file(self, path, remote_name=None, progress_callback=None):
+            def __init__(self):
+                self.previous_remote_name = None
+
+            def upload_file(self, path, remote_name=None, progress_callback=None,
+                            previous_remote_name=None):
+                self.previous_remote_name = previous_remote_name
                 if progress_callback:
                     progress_callback(5, 5)
                 return True, f"Uploaded {remote_name}"
 
-        panel = AudioPanel(AcceptingModem(), FakeLogger())
+        modem = AcceptingModem()
+        panel = AudioPanel(modem, FakeLogger(), settings=settings)
         with tempfile.TemporaryDirectory() as temp_dir:
             path = os.path.join(temp_dir, "input.wav")
             write_wav(path, 8000, 1, b"\x00\x00" * 10)
@@ -582,6 +752,157 @@ class AudioUploadRegressionTests(unittest.TestCase):
         self.assertIn("Ready:", panel.status_label.text())
         self.assertIsNone(panel.worker)
         self.assertTrue(panel.upload_btn.isEnabled())
+        self.assertEqual(
+            settings.value(AudioPanel.SETTINGS_PREFIX + "remote_name"), "input.wav")
+        self.assertEqual(modem.previous_remote_name, "old.wav")
+        self.assertGreater(
+            settings.value(AudioPanel.SETTINGS_PREFIX + "remote_size"), 0)
+
+    def test_audio_panel_settings_survive_reopening(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = os.path.join(temp_dir, "settings.ini")
+            source_path = os.path.join(temp_dir, "saved.wav")
+            first_settings = QSettings(config_path, QSettings.Format.IniFormat)
+            first_panel = AudioPanel(
+                FakeCallModem(), FakeLogger(), settings=first_settings)
+            first_panel._remember_audio(
+                "saved.wav", 123, source_path, 456, 1_798_184_630_665_444_879)
+
+            reopened_settings = QSettings(config_path, QSettings.Format.IniFormat)
+            reopened_panel = AudioPanel(
+                FakeCallModem(), FakeLogger(), settings=reopened_settings)
+
+            self.assertEqual(reopened_panel.remote_name, None)
+            self.assertEqual(reopened_panel.file_input.text(), source_path)
+            self.assertEqual(reopened_panel._saved_audio["remote_name"], "saved.wav")
+            self.assertEqual(
+                reopened_panel._saved_audio["source_mtime_ns"],
+                1_798_184_630_665_444_879)
+
+    def test_audio_panel_reuses_saved_audio_after_modem_size_check(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "saved.wav")
+            write_wav(path, 8000, 1, b"\x00\x00" * 10)
+            source_stat = os.stat(path)
+            expected_size = os.path.getsize(path)
+            settings = FakeSettings({
+                AudioPanel.SETTINGS_PREFIX + "remote_name": "saved.wav",
+                AudioPanel.SETTINGS_PREFIX + "remote_size": expected_size,
+                AudioPanel.SETTINGS_PREFIX + "source_path": path,
+                AudioPanel.SETTINGS_PREFIX + "source_size": source_stat.st_size,
+                AudioPanel.SETTINGS_PREFIX + "source_mtime_ns": source_stat.st_mtime_ns,
+            })
+
+            class ExistingFileModem:
+                connected = True
+                checked_name = None
+
+                def get_remote_file_size(self, remote_name):
+                    self.checked_name = remote_name
+                    return expected_size, "Found saved.wav"
+
+            modem = ExistingFileModem()
+            panel = AudioPanel(modem, FakeLogger(), settings=settings)
+            panel.on_modem_connection_changed(True)
+            panel._start_saved_file_check()
+            worker = panel.worker
+            loop = QEventLoop()
+            worker.finished.connect(loop.quit)
+            timeout = QTimer()
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(loop.quit)
+            timeout.start(5000)
+            loop.exec()
+            timeout.stop()
+            worker.wait()
+            QApplication.processEvents()
+
+            self.assertEqual(modem.checked_name, "saved.wav")
+            self.assertEqual(panel.file_input.text(), path)
+            self.assertTrue(panel.audio_ready)
+            self.assertEqual(panel.remote_name, "saved.wav")
+            self.assertIn("Ready in modem", panel.status_label.text())
+            self.assertIsNone(panel.worker)
+
+    def test_audio_panel_rejects_saved_audio_size_mismatch(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "saved.wav")
+            write_wav(path, 8000, 1, b"\x00\x00" * 10)
+            source_stat = os.stat(path)
+            expected_size = os.path.getsize(path)
+            settings = FakeSettings({
+                AudioPanel.SETTINGS_PREFIX + "remote_name": "saved.wav",
+                AudioPanel.SETTINGS_PREFIX + "remote_size": expected_size,
+                AudioPanel.SETTINGS_PREFIX + "source_path": path,
+                AudioPanel.SETTINGS_PREFIX + "source_size": source_stat.st_size,
+                AudioPanel.SETTINGS_PREFIX + "source_mtime_ns": source_stat.st_mtime_ns,
+            })
+
+            class ChangedFileModem:
+                connected = True
+
+                def get_remote_file_size(self, remote_name):
+                    return expected_size + 1, "Found saved.wav"
+
+            panel = AudioPanel(ChangedFileModem(), FakeLogger(), settings=settings)
+            panel.on_modem_connection_changed(True)
+            panel._start_saved_file_check()
+            worker = panel.worker
+            loop = QEventLoop()
+            worker.finished.connect(loop.quit)
+            timeout = QTimer()
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(loop.quit)
+            timeout.start(5000)
+            loop.exec()
+            timeout.stop()
+            worker.wait()
+            QApplication.processEvents()
+
+            self.assertFalse(panel.audio_ready)
+            self.assertIsNone(panel.remote_name)
+            self.assertIn("size mismatch", panel.status_label.text())
+            self.assertIsNone(panel.worker)
+
+    def test_audio_panel_can_adopt_matching_file_from_older_modem_upload(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "legacy.wav")
+            write_wav(path, 8000, 1, b"\x00\x00" * 10)
+            source_stat = os.stat(path)
+            expected_size = os.path.getsize(path)
+
+            class ExistingFileModem:
+                connected = True
+
+                def get_remote_file_size(self, remote_name):
+                    self.checked_name = remote_name
+                    return expected_size, "Found legacy.wav"
+
+            modem = ExistingFileModem()
+            settings = FakeSettings()
+            panel = AudioPanel(modem, FakeLogger(), settings=settings)
+            panel.file_input.setText(path)
+            panel._source_check_timer.stop()
+            panel._check_selected_file()
+            worker = panel.worker
+            loop = QEventLoop()
+            worker.finished.connect(loop.quit)
+            timeout = QTimer()
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(loop.quit)
+            timeout.start(5000)
+            loop.exec()
+            timeout.stop()
+            worker.wait()
+            QApplication.processEvents()
+
+            self.assertEqual(modem.checked_name, "legacy.wav")
+            self.assertTrue(panel.audio_ready)
+            self.assertEqual(panel.remote_name, "legacy.wav")
+            self.assertEqual(
+                settings.value(AudioPanel.SETTINGS_PREFIX + "source_size"),
+                source_stat.st_size)
+            self.assertIn("Ready in modem", panel.status_label.text())
 
 
 if __name__ == "__main__":

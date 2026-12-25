@@ -147,8 +147,8 @@ class CallPanel(QWidget):
         if self.audio_call_timer.isActive():
             self.logger.warning("Wait for the current audio call to finish")
             return
-        if self.audio_panel.is_uploading:
-            self.logger.warning("Wait for the audio upload to finish before calling")
+        if self.audio_panel.is_busy:
+            self.logger.warning("Wait for the audio operation to finish before calling")
             return
         number = self.phone_input.text().strip()
         if not number:
@@ -189,8 +189,8 @@ class CallPanel(QWidget):
         self._start_network_timer()
 
     def place_call(self):
-        if self.audio_panel.is_uploading:
-            self.logger.warning("Cannot start a call while audio upload is in progress")
+        if self.audio_panel.is_busy:
+            self.logger.warning("Cannot start a call while an audio operation is in progress")
             self.stop_calling()
             return
         if (self.audio_panel.play_checkbox.isChecked()
@@ -340,8 +340,8 @@ class CallPanel(QWidget):
         if self.audio_call_timer.isActive():
             self.logger.warning("Wait for the current audio call to finish")
             return
-        if self.audio_panel.is_uploading:
-            self.logger.warning("Wait for the audio upload to finish before calling")
+        if self.audio_panel.is_busy:
+            self.logger.warning("Wait for the audio operation to finish before calling")
             return
         if (self.audio_panel.play_checkbox.isChecked()
                 and not self.audio_panel.audio_ready):

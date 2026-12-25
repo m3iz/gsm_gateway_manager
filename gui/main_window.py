@@ -68,10 +68,10 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
 
     def closeEvent(self, event):
-        if self.call_panel.audio_panel.is_uploading:
+        if self.call_panel.audio_panel.is_busy:
             QMessageBox.warning(
-                self, "Audio upload in progress",
-                "Wait for the modem upload to finish before closing the application.")
+                self, "Audio operation in progress",
+                "Wait for the audio operation to finish before closing the application.")
             event.ignore()
             return
         super().closeEvent(event)
@@ -101,6 +101,7 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
 
     def on_connection_changed(self, connected):
+        self.call_panel.audio_panel.on_modem_connection_changed(connected)
         if connected:
             self.imei_panel.read_imei()
 

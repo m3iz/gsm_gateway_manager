@@ -3,6 +3,7 @@ import re
 import time
 from typing import Optional
 from .serial_manager import SerialManager
+from . import audio_utils
 from . import at_commands as at
 
 class GsmModem:
@@ -227,7 +228,7 @@ class GsmModem:
         return name
 
     def upload_file(self, local_path: str, remote_name: str = None,
-                    progress_callback=None):
+                    progress_callback=None, previous_remote_name: str = None):
         """
         Upload a file to the modem EFS (C:/) via AT+CFTRANRX.
 
@@ -240,10 +241,20 @@ class GsmModem:
         if not os.path.isfile(local_path):
             return False, f"File not found: {local_path}"
         try:
+            audio_utils.validate_audio_size(os.path.getsize(local_path))
+        except OSError as e:
+            return False, f"Cannot inspect file size: {e}"
+        except ValueError as e:
+            return False, str(e)
+        try:
             with open(local_path, "rb") as f:
                 data = f.read()
         except OSError as e:
             return False, f"Cannot read file: {e}"
+        try:
+            audio_utils.validate_audio_size(len(data))
+        except ValueError as e:
+            return False, str(e)
         if not data:
             return False, "File is empty"
 
@@ -251,11 +262,23 @@ class GsmModem:
         remote_path = f"C:/{name}"
         port = self.serial.port
 
-        delete_response = self.serial.send_command(at.AT_FSDEL.format(name), timeout=3)
-        # A plain ERROR is returned when the file does not exist; final size
-        # verification below still ensures that the replacement is complete.
-        if not any(line.strip() in ("OK", "ERROR") for line in delete_response):
-            return False, f"Unexpected response deleting modem file: {delete_response}"
+        selected, message = self._select_c_directory()
+        if not selected:
+            return False, message
+
+        files_to_delete = []
+        if previous_remote_name:
+            previous_name = self._sanitize_remote_name(previous_remote_name)
+            if previous_name != name:
+                files_to_delete.append(previous_name)
+        files_to_delete.append(name)
+        deleted_files = []
+        for file_name in files_to_delete:
+            deleted, message = self._delete_file_in_current_directory(file_name)
+            if not deleted:
+                return False, message
+            if message.startswith("Deleted old modem file "):
+                deleted_files.append(file_name)
 
         try:
             port.reset_input_buffer()
@@ -325,7 +348,104 @@ class GsmModem:
         if not size_ok:
             return False, f"Size verification failed: {verify}"
 
-        return True, f"Uploaded {name} ({total} bytes)"
+        message = f"Uploaded {name} ({total} bytes)"
+        if deleted_files:
+            message += f"; deleted previous modem audio: {', '.join(deleted_files)}"
+        return True, message
+
+    def _select_c_directory(self):
+        response = self.serial.send_command(at.AT_FSCD.format("C:"), timeout=3)
+        if any("ERROR" in line.upper() for line in response):
+            return False, f"Modem could not select C:/ as the current directory: {response}"
+        if not any(line.strip() == "OK" for line in response):
+            return False, f"Modem did not complete C:/ directory selection: {response}"
+
+        response = self.serial.send_command(at.AT_FSCD_QUERY, timeout=3)
+        if any("ERROR" in line.upper() for line in response):
+            return False, f"Modem could not verify the current directory: {response}"
+        if not any(line.strip() == "OK" for line in response):
+            return False, f"Modem did not complete the current-directory query: {response}"
+        current_directory = next(
+            (line.split(":", 1)[1].strip().strip('"')
+             for line in response if "+FSCD:" in line),
+            "",
+        )
+        if not current_directory.upper().startswith("C:"):
+            return False, f"Modem selected an unexpected directory: {current_directory!r}"
+        return True, ""
+
+    def _file_size_in_current_directory(self, name: str):
+        response = self.serial.send_command(at.AT_FSATTRI.format(name), timeout=3)
+        if response == ["ERROR"]:
+            return None, f"{name} is not present in C:/"
+        if any("ERROR" in line.upper() for line in response):
+            return None, f"Modem could not inspect {name}: {response}"
+        if not any(line.strip() == "OK" for line in response):
+            return None, f"Modem did not complete file inspection: {response}"
+
+        for line in response:
+            if "+FSATTRI:" in line:
+                try:
+                    return int(line.split(":", 1)[1].strip()), f"Found {name}"
+                except ValueError:
+                    return None, f"Invalid file size returned by modem: {line}"
+        return None, f"Modem did not report a size for {name}: {response}"
+
+    def _file_exists_in_current_directory(self, name: str):
+        response = self.serial.send_command(at.AT_FSLS_FILES, timeout=3)
+        if any("ERROR" in line.upper() for line in response):
+            return None, f"Modem could not list files in C:/: {response}"
+        if not any(line.strip() == "OK" for line in response):
+            return None, f"Modem did not complete the C:/ file listing: {response}"
+
+        file_lines = []
+        found_files_header = False
+        for line in response:
+            if "FILES:" in line:
+                found_files_header = True
+                file_lines.append(line.split("FILES:", 1)[1])
+            elif found_files_header and line.strip() != "OK":
+                file_lines.append(line)
+        if not found_files_header:
+            # FSLS omits empty categories, so OK without FILES means no files.
+            return False, ""
+
+        filename_pattern = re.compile(
+            rf"(?<![A-Za-z0-9._-]){re.escape(name)}(?![A-Za-z0-9._-])",
+            re.IGNORECASE,
+        )
+        return any(filename_pattern.search(line) for line in file_lines), ""
+
+    def _delete_file_in_current_directory(self, name: str):
+        exists, message = self._file_exists_in_current_directory(name)
+        if exists is None:
+            return False, message
+        if not exists:
+            return True, f"{name} is not present in C:/"
+
+        response = self.serial.send_command(at.AT_FSDEL.format(name), timeout=3)
+        if any("ERROR" in line.upper() for line in response):
+            return False, f"Modem failed to delete old file {name}: {response}"
+        if not any(line.strip() == "OK" for line in response):
+            return False, f"Modem did not confirm deletion of {name}: {response}"
+
+        still_exists, message = self._file_exists_in_current_directory(name)
+        if still_exists is None:
+            return False, f"Could not verify deletion of {name}: {message}"
+        if still_exists:
+            return False, f"Old modem file {name} still exists after AT+FSDEL"
+        return True, f"Deleted old modem file {name}"
+
+    def get_remote_file_size(self, remote_name: str):
+        """Return (file size, message) for a file in modem storage."""
+        if not self._port_ready():
+            return None, "Modem not connected"
+
+        name = self._sanitize_remote_name(remote_name)
+        selected, message = self._select_c_directory()
+        if not selected:
+            return None, message
+        return self._file_size_in_current_directory(name)
 
     def play_audio(self, remote_name: str, play_path: int = 1, repeat: int = 1) -> bool:
         """

@@ -21,9 +21,12 @@ ATH = "ATH"  # Hang up
 AT_CCMXPLAY = 'AT+CCMXPLAY="{}",{},{}'  # file, play_path (0=local, 1=remote), repeat
 AT_CCMXSTOP = "AT+CCMXSTOP"
 AT_CFTRANRX = 'AT+CFTRANRX="{}",{}'  # remote path, size
+AT_FSCD = 'AT+FSCD="{}"'
+AT_FSCD_QUERY = "AT+FSCD?"
 AT_FSATTRI = 'AT+FSATTRI="{}"'
 AT_FSDEL = 'AT+FSDEL="{}"'
 AT_FSLS = "AT+FSLS"
+AT_FSLS_FILES = "AT+FSLS=2"
 AT_FSMEM = "AT+FSMEM"
 
 # SMS
